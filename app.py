@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
-# Streamlit Web App: EMA23 Long-Swing Backtest (3% / 1% rule)
-# 一個網址，手機可用；輸入代碼→回測→表格/績效/圖→下載報表&圖片
+# Streamlit Web App: EMA23 Long-Swing Backtest (3% / 1% rule) — Plotly互動版
 
 import io
 import re
@@ -9,22 +8,20 @@ import numpy as np
 import pandas as pd
 import yfinance as yf
 import streamlit as st
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
+import plotly.graph_objects as go
 
-# ===== Global Strategy Params (可在側欄調整) =====
+# ========= 全域預設參數 =========
 DEFAULT_EMA_SPAN = 23
-DEFAULT_CROSS_FILTER = 0.03   # 3% on crossover day
-DEFAULT_CONSEC_FILTER = 0.01  # 1% consecutive filter
+DEFAULT_CROSS_FILTER = 0.03   # 3%
+DEFAULT_CONSEC_FILTER = 0.01  # 1%
 DEFAULT_CONSEC_N = 2
 DEFAULT_LOOKBACK = "2y"
 
 st.set_page_config(page_title="EMA23 Strategy Backtest", page_icon="📈", layout="wide")
 
-# ===== Helpers =====
+# ========= 小工具 =========
 def normalize_ticker(raw: str) -> str:
     s = raw.strip().upper()
-    # 純數字或數字+T 視為台股，自動補 .TW
     if re.fullmatch(r"\d+[A-Z]?", s) and not s.endswith(".TW"):
         s = s.rstrip("T") + ".TW"
     return s
@@ -40,7 +37,7 @@ def download_df(ticker: str, lookback: str) -> pd.DataFrame:
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
 
-    # 常見欄位別名處理
+    # 別名處理
     rename_map = {}
     for c in list(df.columns):
         low = str(c).lower()
@@ -136,60 +133,85 @@ def summarize(trades_df: pd.DataFrame) -> pd.DataFrame:
         "Value":  [total_trades, closed, round(win_rate,2), round(total_ret,2), round(avg_ret,2)]
     })
 
-def plot_chart(df: pd.DataFrame, trades_df: pd.DataFrame, ema_span: int, title: str):
+def to_excel_bytes(trades_df: pd.DataFrame, summary_df: pd.DataFrame, ticker: str, ema_span: int) -> bytes:
+    bio = io.BytesIO()
+    with pd.ExcelWriter(bio, engine="xlsxwriter") as writer:
+        trades_df.to_excel(writer, index=False, sheet_name="Trades")
+        summary_df.to_excel(writer, index=False, sheet_name="Summary")
+    bio.seek(0)
+    return bio.read()
+
+# ========= Plotly 繪圖（互動） =========
+def make_plotly_figure(df: pd.DataFrame, trades_df: pd.DataFrame, ema_span: int, title: str) -> go.Figure:
     d = df.copy()
     d["Date"] = pd.to_datetime(d["Date"])
     d["EMA"] = d["Close"].ewm(span=ema_span, adjust=False).mean()
 
-    fig, ax = plt.subplots(figsize=(12,6))
-    ax.plot(d["Date"], d["Close"], label="Close", linewidth=1)
-    ax.plot(d["Date"], d["EMA"],   label=f"EMA{ema_span}", linewidth=1.4)
+    fig = go.Figure()
 
-    closed = trades_df[trades_df["Sell Date"].notna()]
-    openpos = trades_df[trades_df["Sell Date"].isna()]
-    for _, r in closed.iterrows():
-        ax.scatter(pd.to_datetime(r["Buy Date"]),  r["Buy Px"],  marker="^", s=90, color="green", label="Buy")
-        ax.scatter(pd.to_datetime(r["Sell Date"]), r["Sell Px"], marker="v", s=90, color="red",   label="Sell")
-    for _, r in openpos.iterrows():
-        ax.scatter(pd.to_datetime(r["Buy Date"]),  r["Buy Px"],  marker="^", s=110, color="gold", edgecolors="black", label="Open")
+    # Close
+    fig.add_trace(go.Scatter(
+        x=d["Date"], y=d["Close"],
+        mode="lines", name="Close",
+        line=dict(color="black", width=1)
+    ))
+    # EMA
+    fig.add_trace(go.Scatter(
+        x=d["Date"], y=d["EMA"],
+        mode="lines", name=f"EMA{ema_span}",
+        line=dict(color="#ff8c00", width=2)
+    ))
 
-    ax.xaxis.set_major_locator(mdates.AutoDateLocator())
-    ax.xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
-    plt.setp(ax.get_xticklabels(), rotation=45, ha="right")
-    ax.set_xlabel("Date"); ax.set_ylabel("Price")
-    ax.set_title(title)
-    # 去重 legend
-    handles, labels = ax.get_legend_handles_labels()
-    uniq = {}
-    for h, l in zip(handles, labels):
-        if l not in uniq: uniq[l] = h
-    ax.legend(uniq.values(), uniq.keys())
-    ax.grid(True, alpha=0.3)
-    fig.tight_layout()
+    # Buy/Sell/Open markers
+    if not trades_df.empty:
+        closed = trades_df[trades_df["Sell Date"].notna()]
+        openpos = trades_df[trades_df["Sell Date"].isna()]
+
+        if not closed.empty:
+            fig.add_trace(go.Scatter(
+                x=pd.to_datetime(closed["Buy Date"]),
+                y=closed["Buy Px"],
+                mode="markers",
+                name="Buy",
+                marker=dict(symbol="triangle-up", size=12, color="green"),
+                hovertemplate="Buy: %{y}<br>%{x|%Y-%m-%d}<extra></extra>"
+            ))
+            fig.add_trace(go.Scatter(
+                x=pd.to_datetime(closed["Sell Date"]),
+                y=closed["Sell Px"],
+                mode="markers",
+                name="Sell",
+                marker=dict(symbol="triangle-down", size=12, color="red"),
+                hovertemplate="Sell: %{y}<br>%{x|%Y-%m-%d}<extra></extra>"
+            ))
+        if not openpos.empty:
+            fig.add_trace(go.Scatter(
+                x=pd.to_datetime(openpos["Buy Date"]),
+                y=openpos["Buy Px"],
+                mode="markers",
+                name="Open",
+                marker=dict(symbol="triangle-up", size=14, color="gold", line=dict(color="black", width=1)),
+                hovertemplate="Open: %{y}<br>%{x|%Y-%m-%d}<extra></extra>"
+            ))
+
+    fig.update_layout(
+        title=title,
+        xaxis_title="Date",
+        yaxis_title="Price",
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+        margin=dict(l=10, r=10, t=60, b=10),
+    )
+    fig.update_xaxes(rangeslider_visible=False)
     return fig
 
-def to_excel_bytes(trades_df: pd.DataFrame, summary_df: pd.DataFrame, ticker: str, ema_span: int) -> bytes:
-    bio = io.BytesIO()
-    try:
-        with pd.ExcelWriter(bio, engine="xlsxwriter") as writer:
-            trades_df.to_excel(writer, index=False, sheet_name="Trades")
-            summary_df.to_excel(writer, index=False, sheet_name="Summary")
-        bio.seek(0)
-    except Exception:
-        # 退化：至少輸出交易表
-        with pd.ExcelWriter(bio) as writer:
-            trades_df.to_excel(writer, index=False, sheet_name="Trades")
-        bio.seek(0)
-    return bio.read()
+def fig_to_png_bytes_plotly(fig: go.Figure) -> bytes:
+    # 需要 kaleido
+    png = fig.to_image(format="png", scale=2, engine="kaleido")
+    return png
 
-def fig_to_png_bytes(fig) -> bytes:
-    bio = io.BytesIO()
-    fig.savefig(bio, format="png", dpi=150, bbox_inches="tight")
-    bio.seek(0)
-    return bio.read()
-
-# ===== UI =====
-st.title("📈 EMA23 Strategy Backtest (3% / 1% rule)")
+# ========= 介面 =========
+st.title("📈 EMA23 Strategy Backtest (3% / 1% rule) — Interactive")
 
 with st.sidebar:
     st.header("Settings")
@@ -223,12 +245,12 @@ if run_btn:
             st.subheader("Summary")
             st.table(summary_df)
 
-        # Chart
-        st.subheader("Chart")
-        fig = plot_chart(df, trades_df, ema_span, f"{ticker} EMA{ema_span} Strategy (3% / 1% rule)")
-        st.pyplot(fig, use_container_width=True)
+        # 互動圖
+        st.subheader("Chart (Pinch to zoom on mobile)")
+        fig = make_plotly_figure(df, trades_df, ema_span, f"{ticker} EMA{ema_span} Strategy (3% / 1% rule)")
+        st.plotly_chart(fig, use_container_width=True, config={"displaylogo": False})
 
-        # Downloads
+        # 下載區
         st.subheader("Download")
         xlsx_bytes = to_excel_bytes(trades_df, summary_df, ticker, ema_span)
         st.download_button(
@@ -238,17 +260,22 @@ if run_btn:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True
         )
-        png_bytes = fig_to_png_bytes(fig)
-        st.download_button(
-            "🖼️ Download Chart (PNG)",
-            data=png_bytes,
-            file_name=f"chart_{ticker.replace('.','_')}_EMA{ema_span}.png",
-            mime="image/png",
-            use_container_width=True
-        )
+
+        # 圖片下載（Plotly -> PNG）
+        try:
+            png_bytes = fig_to_png_bytes_plotly(fig)
+            st.download_button(
+                "🖼️ Download Chart (PNG)",
+                data=png_bytes,
+                file_name=f"chart_{ticker.replace('.','_')}_EMA{ema_span}.png",
+                mime="image/png",
+                use_container_width=True
+            )
+        except Exception as e:
+            st.info("若要下載圖檔，請在 requirements.txt 加入 `kaleido`。")
 
     except Exception as e:
         st.error(f"Error: {e}")
         st.stop()
 else:
-    st.info("輸入代碼與參數，按下 **Run Backtest 🚀** 開始。手機也能用喔！")
+    st.info("輸入代碼與參數，按下 **Run Backtest 🚀** 開始。手機可雙指縮放圖表。")
