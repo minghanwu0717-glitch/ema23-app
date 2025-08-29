@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# EMA23 回測（3% / 1% 規則）— Plotly 互動版 + 明日預掛觸發價
+# EMA23 回測（3% / 1% 規則）— Plotly 互動版 + 明日預掛觸發價 + K棒 + 成交量 + 最後價標示
 # 圖上的線條/圖例用英文，其餘 UI 皆為繁體中文
 
 import io
@@ -10,6 +10,7 @@ import pandas as pd
 import yfinance as yf
 import streamlit as st
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 # ============ 預設參數 ============
 DEFAULT_EMA_SPAN = 23
@@ -22,9 +23,9 @@ st.set_page_config(page_title="EMA23 回測（3%/1%）", page_icon="📈", layou
 # ============ 小工具 ============
 def normalize_ticker(raw: str) -> str:
     s = raw.strip().upper()
-    # 台股只輸入數字時自動補 .TW
+    # 台股只輸入數字（或尾碼一個英文字）時自動補 .TW
     if re.fullmatch(r"\d+[A-Z]?", s) and not s.endswith(".TW"):
-        s = s.rstrip("T") + ".TW"
+        s = s + ".TW"
     return s
 
 @st.cache_data(show_spinner=False, ttl=600)
@@ -42,14 +43,16 @@ def download_df(ticker: str, lookback: str) -> pd.DataFrame:
     rename = {}
     for c in list(df.columns):
         low = str(c).lower()
-        if "date" in low and "Date" not in df.columns: rename[c] = "Date"
-        if "close" in low and "Close" not in df.columns: rename[c] = "Close"
-        if "high" in low and "High" not in df.columns: rename[c] = "High"
-        if "low"  in low and "Low"  not in df.columns: rename[c] = "Low"
+        if "date"   in low and "Date"   not in df.columns: rename[c] = "Date"
+        if "open"   in low and "Open"   not in df.columns: rename[c] = "Open"
+        if "close"  in low and "Close"  not in df.columns: rename[c] = "Close"
+        if "high"   in low and "High"   not in df.columns: rename[c] = "High"
+        if "low"    in low and "Low"    not in df.columns: rename[c] = "Low"
+        if "volume" in low and "Volume" not in df.columns: rename[c] = "Volume"
     if rename:
         df = df.rename(columns=rename)
 
-    need = {"Date", "Close", "High", "Low"}
+    need = {"Date", "Open", "Close", "High", "Low", "Volume"}
     if df.empty or (need - set(df.columns)):
         raise RuntimeError(f"資料不足或缺欄位：{need - set(df.columns)}，實際欄位：{list(df.columns)}")
     return df
@@ -153,19 +156,43 @@ def make_plotly_figure(df: pd.DataFrame, trades_df: pd.DataFrame,
     d["Date"] = pd.to_datetime(d["Date"])
     d["EMA"] = d["Close"].ewm(span=ema_span, adjust=False).mean()
 
-    fig = go.Figure()
-    # Close（英文）
+    # 成交量顏色：漲紅跌綠（以當日 Close vs Open）
+    vol_colors = np.where(d["Close"] >= d["Open"], "red", "green")
+
+    fig = make_subplots(
+        rows=2, cols=1, shared_xaxes=True,
+        row_heights=[0.75, 0.25], vertical_spacing=0.05,
+        subplot_titles=(title, "Volume")
+    )
+
+    # --- K 棒（漲紅、跌綠）---
+    fig.add_trace(go.Candlestick(
+        x=d["Date"], open=d["Open"], high=d["High"], low=d["Low"], close=d["Close"],
+        name="Candle",
+        increasing_line_color="red",   increasing_fillcolor="red",
+        decreasing_line_color="green", decreasing_fillcolor="green",
+        showlegend=True
+    ), row=1, col=1)
+
+    # --- Close（改為亮藍，手機暗色也清楚） ---
     fig.add_trace(go.Scatter(
         x=d["Date"], y=d["Close"], mode="lines", name="Close",
-        line=dict(color="black", width=1)
-    ))
-    # EMA（英文）
+        line=dict(color="#1f77b4", width=1.2)
+    ), row=1, col=1)
+
+    # --- EMA（橘色） ---
     fig.add_trace(go.Scatter(
         x=d["Date"], y=d["EMA"], mode="lines", name=f"EMA{ema_span}",
         line=dict(color="#ff8c00", width=2)
-    ))
+    ), row=1, col=1)
 
-    # 買賣點（英文）
+    # --- 成交量（下圖，柱狀，漲紅跌綠） ---
+    fig.add_trace(go.Bar(
+        x=d["Date"], y=d["Volume"], name="Volume",
+        marker=dict(color=vol_colors), opacity=0.8, showlegend=False
+    ), row=2, col=1)
+
+    # --- 買賣點標記（英文） ---
     if not trades_df.empty:
         closed = trades_df[trades_df["賣出日"].notna()]
         openpos = trades_df[trades_df["賣出日"].isna()]
@@ -174,29 +201,41 @@ def make_plotly_figure(df: pd.DataFrame, trades_df: pd.DataFrame,
             fig.add_trace(go.Scatter(
                 x=pd.to_datetime(closed["買進日"]), y=closed["進價"],
                 mode="markers", name="Buy",
-                marker=dict(symbol="triangle-up", size=12, color="green"),
-            ))
+                marker=dict(symbol="triangle-up", size=12, color="goldenrod", line=dict(width=0.5, color="black")),
+            ), row=1, col=1)
             fig.add_trace(go.Scatter(
                 x=pd.to_datetime(closed["賣出日"]), y=closed["賣價"],
                 mode="markers", name="Sell",
-                marker=dict(symbol="triangle-down", size=12, color="red"),
-            ))
+                marker=dict(symbol="triangle-down", size=12, color="purple", line=dict(width=0.5, color="black")),
+            ), row=1, col=1)
         if not openpos.empty:
             fig.add_trace(go.Scatter(
                 x=pd.to_datetime(openpos["買進日"]), y=openpos["進價"],
                 mode="markers", name="Open",
                 marker=dict(symbol="triangle-up", size=14, color="gold",
                             line=dict(color="black", width=1)),
-            ))
+            ), row=1, col=1)
 
+    # --- 顯示最後一筆數值（右上角註記） ---
+    last = d.iloc[-1]
+    last_text = f"Close: {last['Close']:.2f}<br>EMA{ema_span}: {last['EMA']:.2f}<br>Vol: {int(last['Volume']):,}"
+    fig.add_annotation(
+        x=last["Date"], y=last["High"] if pd.notna(last["High"]) else last["Close"],
+        xref="x", yref="y1",
+        text=last_text, showarrow=True, arrowhead=2, ax=40, ay=-60,
+        bgcolor="rgba(255,255,255,0.8)", bordercolor="black", borderwidth=1,
+        align="left"
+    )
+
+    # 版面 & 座標
     fig.update_layout(
-        title=title,
-        xaxis_title="Date", yaxis_title="Price",
         hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
         margin=dict(l=10, r=10, t=60, b=10),
     )
-    fig.update_xaxes(rangeslider_visible=False)
+    fig.update_xaxes(rangeslider_visible=False, row=1, col=1)
+    fig.update_yaxes(title_text="Price", row=1, col=1)
+    fig.update_yaxes(title_text="Volume", row=2, col=1)
     return fig
 
 # ============ 明日「預掛」觸發價 ============
@@ -240,7 +279,7 @@ def compute_nextday_triggers(today_close: float, today_ema: float, ema_span: int
     )
 
 # ============ UI ============
-st.title("📈 EMA23 回測（3% / 1% 規則）— 互動圖 + 明日預掛")
+st.title("📈 EMA23 回測（3% / 1% 規則）— 互動圖 + 明日預掛 + K棒&量")
 
 with st.sidebar:
     st.header("參數設定")
@@ -266,6 +305,7 @@ if run_btn:
             summary_df = summarize(trades_df)
             time.sleep(0.2)
 
+        # 畫面：交易明細 / 摘要
         c1, c2 = st.columns([2, 1])
         with c1:
             st.subheader("交易明細")
@@ -277,13 +317,23 @@ if run_btn:
             st.subheader("摘要統計")
             st.table(summary_df)
 
-        # 互動圖（圖例英文）
+            # 顯示「最後一筆」數值（同步圖上的 annotation）
+            last_row = df.iloc[-1].copy()
+            ema_last = df["Close"].ewm(span=int(ema_span), adjust=False).mean().iloc[-1]
+            st.metric("最新收盤 Close", f"{last_row['Close']:.2f}")
+            st.metric(f"最新 EMA{int(ema_span)}", f"{ema_last:.2f}")
+            st.metric("最新成交量 Volume", f"{int(last_row['Volume']):,}")
+
+        # 互動圖（K棒 + Close + EMA；下方成交量）
         st.subheader("走勢圖（手機可雙指縮放）")
         fig = make_plotly_figure(
             df, trades_df, int(ema_span),
             f"{ticker} EMA{int(ema_span)} Strategy (3% / 1% rule)"
         )
-        st.plotly_chart(fig, use_container_width=True, config={"displaylogo": False})
+        st.plotly_chart(
+            fig, use_container_width=True,
+            config={"displaylogo": False, "responsive": True}
+        )
 
         # ===== 明日預掛觸發價（中文） =====
         if show_triggers:
