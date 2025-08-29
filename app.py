@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-# Streamlit Web App: EMA23 Long-Swing Backtest (3% / 1% rule) — Plotly互動版
+# EMA23 回測（3% / 1% 規則）— Plotly 互動版 + 明日預掛觸發價
+# 圖上的線條/圖例用英文，其餘 UI 皆為繁體中文
 
 import io
 import re
@@ -10,18 +11,18 @@ import yfinance as yf
 import streamlit as st
 import plotly.graph_objects as go
 
-# ========= 全域預設參數 =========
+# ============ 預設參數 ============
 DEFAULT_EMA_SPAN = 23
 DEFAULT_CROSS_FILTER = 0.03   # 3%
 DEFAULT_CONSEC_FILTER = 0.01  # 1%
 DEFAULT_CONSEC_N = 2
-DEFAULT_LOOKBACK = "2y"
 
-st.set_page_config(page_title="EMA23 Strategy Backtest", page_icon="📈", layout="wide")
+st.set_page_config(page_title="EMA23 回測（3%/1%）", page_icon="📈", layout="wide")
 
-# ========= 小工具 =========
+# ============ 小工具 ============
 def normalize_ticker(raw: str) -> str:
     s = raw.strip().upper()
+    # 台股只輸入數字時自動補 .TW
     if re.fullmatch(r"\d+[A-Z]?", s) and not s.endswith(".TW"):
         s = s.rstrip("T") + ".TW"
     return s
@@ -33,34 +34,34 @@ def download_df(ticker: str, lookback: str) -> pd.DataFrame:
         auto_adjust=True, group_by="column", progress=False
     ).reset_index()
 
-    # 扁平欄位
+    # 扁平化欄位
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = [c[0] if isinstance(c, tuple) else c for c in df.columns]
 
-    # 別名處理
-    rename_map = {}
+    # 常見別名對應
+    rename = {}
     for c in list(df.columns):
         low = str(c).lower()
-        if "date"  in low and "Date"  not in df.columns: rename_map[c] = "Date"
-        if "close" in low and "Close" not in df.columns: rename_map[c] = "Close"
-        if "high"  in low and "High"  not in df.columns: rename_map[c] = "High"
-        if "low"   in low and "Low"   not in df.columns: rename_map[c] = "Low"
-    if rename_map:
-        df = df.rename(columns=rename_map)
+        if "date" in low and "Date" not in df.columns: rename[c] = "Date"
+        if "close" in low and "Close" not in df.columns: rename[c] = "Close"
+        if "high" in low and "High" not in df.columns: rename[c] = "High"
+        if "low"  in low and "Low"  not in df.columns: rename[c] = "Low"
+    if rename:
+        df = df.rename(columns=rename)
 
-    required = {"Date", "Close", "High", "Low"}
-    missing = required - set(df.columns)
-    if missing or df.empty:
-        raise RuntimeError(f"Data unavailable or columns missing: {missing} | cols={list(df.columns)}")
-
+    need = {"Date", "Close", "High", "Low"}
+    if df.empty or (need - set(df.columns)):
+        raise RuntimeError(f"資料不足或缺欄位：{need - set(df.columns)}，實際欄位：{list(df.columns)}")
     return df
 
-def backtest(df: pd.DataFrame, ema_span: int, cross_filter: float, consec_filter: float, consec_n: int) -> pd.DataFrame:
+def backtest(df: pd.DataFrame, ema_span: int,
+             cross_filter: float, consec_filter: float, consec_n: int) -> pd.DataFrame:
     out = df.copy()
     out["EMA"] = out["Close"].ewm(span=ema_span, adjust=False).mean()
+
     first_valid = out["EMA"].first_valid_index()
     if first_valid is None:
-        return pd.DataFrame(columns=["Buy Date","Sell Date","Buy Px","Sell Px","Profit %"])
+        return pd.DataFrame(columns=["買進日", "賣出日", "進價", "賣價", "利潤%"])
 
     start_i = int(first_valid) + 1
     trades = []
@@ -77,12 +78,15 @@ def backtest(df: pd.DataFrame, ema_span: int, cross_filter: float, consec_filter
         cl = float(out["Low"].iat[i])
         dt = pd.to_datetime(out["Date"].iat[i]).date()
 
+        # 連續 >1% / < -1% 統計
         above_cnt = above_cnt + 1 if (cc - ce) / ce > consec_filter else 0
         below_cnt = below_cnt + 1 if (ce - cc) / ce > consec_filter else 0
 
+        # 規則 A：突破/跌破 3%（同時要求昨收在 EMA 下/上）
         buy_A  = (pc <= pe) and (cc > ce)  and (ch >= ce * (1.0 + cross_filter))
-        buy_B  = (above_cnt >= consec_n)
         sell_A = (pc >= pe) and (cc < ce)  and (cl <= ce * (1.0 - cross_filter))
+        # 規則 B：連續 N 根（每根 >= 1%）
+        buy_B  = (above_cnt >= consec_n)
         sell_B = (below_cnt >= consec_n)
 
         if position is None:
@@ -95,11 +99,11 @@ def backtest(df: pd.DataFrame, ema_span: int, cross_filter: float, consec_filter
                 sell_date, sell_px = dt, cc
                 profit_pct = (sell_px - buy_px) / buy_px * 100.0
                 trades.append({
-                    "Buy Date":  buy_date,
-                    "Sell Date": sell_date,
-                    "Buy Px":    round(buy_px, 2),
-                    "Sell Px":   round(sell_px, 2),
-                    "Profit %":  round(profit_pct, 2),
+                    "買進日":  buy_date,
+                    "賣出日":  sell_date,
+                    "進價":    round(buy_px, 2),
+                    "賣價":    round(sell_px, 2),
+                    "利潤%":   round(profit_pct, 2),
                 })
                 position = None
                 above_cnt = below_cnt = 0
@@ -107,97 +111,87 @@ def backtest(df: pd.DataFrame, ema_span: int, cross_filter: float, consec_filter
     if position is not None:
         buy_date, buy_px = position
         trades.append({
-            "Buy Date":  buy_date,
-            "Sell Date": None,
-            "Buy Px":    round(buy_px, 2),
-            "Sell Px":   None,
-            "Profit %":  None,
+            "買進日":  buy_date,
+            "賣出日":  None,
+            "進價":    round(buy_px, 2),
+            "賣價":    None,
+            "利潤%":   None,
         })
-
     return pd.DataFrame(trades)
 
 def summarize(trades_df: pd.DataFrame) -> pd.DataFrame:
-    if trades_df.empty or not trades_df["Profit %"].notna().any():
+    if trades_df.empty or not trades_df["利潤%"].notna().any():
         return pd.DataFrame({
-            "Metric": ["Total trades","Closed trades","Win rate (%)","Total return (%)","Avg per trade (%)"],
-            "Value":  [len(trades_df), 0, 0.0, 0.0, 0.0]
+            "項目": ["總交易數", "已平倉數", "勝率(%)", "總報酬(%)", "每筆平均(%)"],
+            "數值": [len(trades_df), 0, 0.0, 0.0, 0.0]
         })
-    profits = trades_df["Profit %"].dropna()
-    total_trades = len(trades_df)
-    closed = len(profits)
-    win_rate = (profits > 0).mean() * 100
-    total_ret = profits.sum()
-    avg_ret = profits.mean()
+    profits = trades_df["利潤%"].dropna()
     return pd.DataFrame({
-        "Metric": ["Total trades","Closed trades","Win rate (%)","Total return (%)","Avg per trade (%)"],
-        "Value":  [total_trades, closed, round(win_rate,2), round(total_ret,2), round(avg_ret,2)]
+        "項目": ["總交易數", "已平倉數", "勝率(%)", "總報酬(%)", "每筆平均(%)"],
+        "數值": [
+            len(trades_df),
+            len(profits),
+            round((profits > 0).mean() * 100, 2),
+            round(profits.sum(), 2),
+            round(profits.mean(), 2)
+        ]
     })
 
-def to_excel_bytes(trades_df: pd.DataFrame, summary_df: pd.DataFrame, ticker: str, ema_span: int) -> bytes:
+def to_excel_bytes(trades_df: pd.DataFrame, summary_df: pd.DataFrame,
+                   ticker: str, ema_span: int) -> bytes:
     bio = io.BytesIO()
     with pd.ExcelWriter(bio, engine="xlsxwriter") as writer:
-        trades_df.to_excel(writer, index=False, sheet_name="Trades")
-        summary_df.to_excel(writer, index=False, sheet_name="Summary")
+        trades_df.to_excel(writer, index=False, sheet_name="交易明細")
+        summary_df.to_excel(writer, index=False, sheet_name="摘要統計")
     bio.seek(0)
     return bio.read()
 
-# ========= Plotly 繪圖（互動） =========
-def make_plotly_figure(df: pd.DataFrame, trades_df: pd.DataFrame, ema_span: int, title: str) -> go.Figure:
+# ============ 圖表（英文圖例） ============
+def make_plotly_figure(df: pd.DataFrame, trades_df: pd.DataFrame,
+                       ema_span: int, title: str) -> go.Figure:
     d = df.copy()
     d["Date"] = pd.to_datetime(d["Date"])
     d["EMA"] = d["Close"].ewm(span=ema_span, adjust=False).mean()
 
     fig = go.Figure()
-
-    # Close
+    # Close（英文）
     fig.add_trace(go.Scatter(
-        x=d["Date"], y=d["Close"],
-        mode="lines", name="Close",
+        x=d["Date"], y=d["Close"], mode="lines", name="Close",
         line=dict(color="black", width=1)
     ))
-    # EMA
+    # EMA（英文）
     fig.add_trace(go.Scatter(
-        x=d["Date"], y=d["EMA"],
-        mode="lines", name=f"EMA{ema_span}",
+        x=d["Date"], y=d["EMA"], mode="lines", name=f"EMA{ema_span}",
         line=dict(color="#ff8c00", width=2)
     ))
 
-    # Buy/Sell/Open markers
+    # 買賣點（英文）
     if not trades_df.empty:
-        closed = trades_df[trades_df["Sell Date"].notna()]
-        openpos = trades_df[trades_df["Sell Date"].isna()]
+        closed = trades_df[trades_df["賣出日"].notna()]
+        openpos = trades_df[trades_df["賣出日"].isna()]
 
         if not closed.empty:
             fig.add_trace(go.Scatter(
-                x=pd.to_datetime(closed["Buy Date"]),
-                y=closed["Buy Px"],
-                mode="markers",
-                name="Buy",
+                x=pd.to_datetime(closed["買進日"]), y=closed["進價"],
+                mode="markers", name="Buy",
                 marker=dict(symbol="triangle-up", size=12, color="green"),
-                hovertemplate="Buy: %{y}<br>%{x|%Y-%m-%d}<extra></extra>"
             ))
             fig.add_trace(go.Scatter(
-                x=pd.to_datetime(closed["Sell Date"]),
-                y=closed["Sell Px"],
-                mode="markers",
-                name="Sell",
+                x=pd.to_datetime(closed["賣出日"]), y=closed["賣價"],
+                mode="markers", name="Sell",
                 marker=dict(symbol="triangle-down", size=12, color="red"),
-                hovertemplate="Sell: %{y}<br>%{x|%Y-%m-%d}<extra></extra>"
             ))
         if not openpos.empty:
             fig.add_trace(go.Scatter(
-                x=pd.to_datetime(openpos["Buy Date"]),
-                y=openpos["Buy Px"],
-                mode="markers",
-                name="Open",
-                marker=dict(symbol="triangle-up", size=14, color="gold", line=dict(color="black", width=1)),
-                hovertemplate="Open: %{y}<br>%{x|%Y-%m-%d}<extra></extra>"
+                x=pd.to_datetime(openpos["買進日"]), y=openpos["進價"],
+                mode="markers", name="Open",
+                marker=dict(symbol="triangle-up", size=14, color="gold",
+                            line=dict(color="black", width=1)),
             ))
 
     fig.update_layout(
         title=title,
-        xaxis_title="Date",
-        yaxis_title="Price",
+        xaxis_title="Date", yaxis_title="Price",
         hovermode="x unified",
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
         margin=dict(l=10, r=10, t=60, b=10),
@@ -205,77 +199,189 @@ def make_plotly_figure(df: pd.DataFrame, trades_df: pd.DataFrame, ema_span: int,
     fig.update_xaxes(rangeslider_visible=False)
     return fig
 
-def fig_to_png_bytes_plotly(fig: go.Figure) -> bytes:
-    # 需要 kaleido
-    png = fig.to_image(format="png", scale=2, engine="kaleido")
-    return png
+# ============ 明日「預掛」觸發價 ============
+def compute_nextday_triggers(today_close: float, today_ema: float, ema_span: int,
+                              cross_filter: float, consec_filter: float, consec_n: int,
+                              streak_up: int, streak_dn: int):
+    """
+    回傳明日可預掛觸發價：
+      - 突破/跌破 3%：需昨收在 EMA 下/上 → 建議才有效
+      - 連續 1%：僅當今天已連續 (N-1) 根時，才提供隔日達標價
+    公式：
+      K = 2 / (span + 1),  E_t = 今日 EMA
+      買進(3%): P >= [(1+f)(1-K)]/[1-K(1+f)] * E_t
+      賣出(3%): P <= [(1-f)(1-K)]/[1-K+Kf]   * E_t
+      連續(1%) 類同，將 f 換 g
+    """
+    K = 2.0 / (ema_span + 1.0)
+    E = float(today_ema)
 
-# ========= 介面 =========
-st.title("📈 EMA23 Strategy Backtest (3% / 1% rule) — Interactive")
+    den_buy = 1.0 - K * (1.0 + cross_filter)
+    den_sel = 1.0 - K + K * cross_filter
+    crossover_buy_price  = ((1.0 + cross_filter) * (1.0 - K) / den_buy) * E if den_buy > 0 else np.nan
+    crossover_sell_price = ((1.0 - cross_filter) * (1.0 - K) / den_sel) * E if den_sel > 0 else np.nan
+
+    consec_buy_price = np.nan
+    consec_sell_price = np.nan
+    if streak_up >= max(0, consec_n - 1):
+        den_cb = 1.0 - K * (1.0 + consec_filter)
+        consec_buy_price = ((1.0 + consec_filter) * (1.0 - K) / den_cb) * E if den_cb > 0 else np.nan
+    if streak_dn >= max(0, consec_n - 1):
+        den_cs = 1.0 - K + K * consec_filter
+        consec_sell_price = ((1.0 - consec_filter) * (1.0 - K) / den_cs) * E if den_cs > 0 else np.nan
+
+    return dict(
+        crossover_buy = round(float(crossover_buy_price), 2)  if np.isfinite(crossover_buy_price)  else None,
+        crossover_sell= round(float(crossover_sell_price), 2) if np.isfinite(crossover_sell_price) else None,
+        consec_buy    = round(float(consec_buy_price), 2)     if np.isfinite(consec_buy_price)     else None,
+        consec_sell   = round(float(consec_sell_price), 2)    if np.isfinite(consec_sell_price)    else None,
+        prereq_buy_ok  = (today_close <= today_ema),
+        prereq_sell_ok = (today_close >= today_ema)
+    )
+
+# ============ UI ============
+st.title("📈 EMA23 回測（3% / 1% 規則）— 互動圖 + 明日預掛")
 
 with st.sidebar:
-    st.header("Settings")
-    raw_ticker = st.text_input("Ticker (e.g., 2317 / 2330.TW / NVDA)", value="3645.TW").strip()
-    lookback = st.selectbox("History", ["1y","2y","3y","5y"], index=1)
-    ema_span = st.number_input("EMA span", min_value=5, max_value=200, value=DEFAULT_EMA_SPAN, step=1)
-    cross_filter = st.number_input("Crossover filter (%)", min_value=0.0, max_value=10.0, value=DEFAULT_CROSS_FILTER*100, step=0.5) / 100.0
-    consec_filter = st.number_input("Consecutive filter (%)", min_value=0.0, max_value=5.0, value=DEFAULT_CONSEC_FILTER*100, step=0.25) / 100.0
-    consec_n = st.number_input("Consecutive bars (>=)", min_value=1, max_value=10, value=DEFAULT_CONSEC_N, step=1)
-    run_btn = st.button("Run Backtest 🚀", use_container_width=True)
+    st.header("參數設定")
+    raw_ticker = st.text_input("股票代碼（例：2317 / 2330.TW / NVDA）", value="3645.TW").strip()
+    lookback = st.selectbox("歷史期間", ["1y", "2y", "3y", "5y"], index=1)
+    ema_span = st.number_input("EMA 期間（天）", min_value=5, max_value=200, value=DEFAULT_EMA_SPAN, step=1)
+    cross_filter = st.number_input("突破/跌破門檻（%）", min_value=0.0, max_value=10.0,
+                                   value=DEFAULT_CROSS_FILTER*100, step=0.5) / 100.0
+    consec_filter = st.number_input("連續門檻（每根至少 %）", min_value=0.0, max_value=5.0,
+                                    value=DEFAULT_CONSEC_FILTER*100, step=0.25) / 100.0
+    consec_n = st.number_input("連續根數（≥）", min_value=1, max_value=10,
+                               value=DEFAULT_CONSEC_N, step=1)
+    show_triggers = st.checkbox("顯示明日『預掛』觸發價", value=True)
+    run_btn = st.button("開始回測 🚀", use_container_width=True)
 
 if run_btn:
     try:
         ticker = normalize_ticker(raw_ticker)
-        st.write(f"**Using ticker:** `{ticker}`")
-        with st.spinner("Downloading & backtesting..."):
+        st.write(f"**目前代碼：** `{ticker}`")
+        with st.spinner("下載資料與回測中…"):
             df = download_df(ticker, lookback)
-            trades_df = backtest(df, ema_span, cross_filter, consec_filter, int(consec_n))
+            trades_df = backtest(df, int(ema_span), cross_filter, consec_filter, int(consec_n))
             summary_df = summarize(trades_df)
             time.sleep(0.2)
 
-        col1, col2 = st.columns([2,1])
-        with col1:
-            st.subheader("Trades")
+        c1, c2 = st.columns([2, 1])
+        with c1:
+            st.subheader("交易明細")
             if trades_df.empty:
-                st.info("No trades found with current parameters.")
+                st.info("本次參數下尚無交易訊號。")
             else:
                 st.dataframe(trades_df, use_container_width=True)
-
-        with col2:
-            st.subheader("Summary")
+        with c2:
+            st.subheader("摘要統計")
             st.table(summary_df)
 
-        # 互動圖
-        st.subheader("Chart (Pinch to zoom on mobile)")
-        fig = make_plotly_figure(df, trades_df, ema_span, f"{ticker} EMA{ema_span} Strategy (3% / 1% rule)")
+        # 互動圖（圖例英文）
+        st.subheader("走勢圖（手機可雙指縮放）")
+        fig = make_plotly_figure(
+            df, trades_df, int(ema_span),
+            f"{ticker} EMA{int(ema_span)} Strategy (3% / 1% rule)"
+        )
         st.plotly_chart(fig, use_container_width=True, config={"displaylogo": False})
 
-        # 下載區
-        st.subheader("Download")
-        xlsx_bytes = to_excel_bytes(trades_df, summary_df, ticker, ema_span)
+        # ===== 明日預掛觸發價（中文） =====
+        if show_triggers:
+            d = df.copy()
+            d["EMA"] = d["Close"].ewm(span=int(ema_span), adjust=False).mean()
+            d = d.dropna().reset_index(drop=True)
+
+            # 計算最後一天的「已連續」狀態
+            up_streak = 0; dn_streak = 0
+            for i in range(len(d)):
+                c = float(d["Close"].iat[i]); e = float(d["EMA"].iat[i])
+                if (c - e) / e > consec_filter:
+                    up_streak += 1; dn_streak = 0
+                elif (e - c) / e > consec_filter:
+                    dn_streak += 1; up_streak = 0
+                else:
+                    up_streak = dn_streak = 0
+
+            last = d.iloc[-1]
+            trig = compute_nextday_triggers(
+                today_close=float(last["Close"]),
+                today_ema=float(last["EMA"]),
+                ema_span=int(ema_span),
+                cross_filter=cross_filter,
+                consec_filter=consec_filter,
+                consec_n=int(consec_n),
+                streak_up=up_streak,
+                streak_dn=dn_streak
+            )
+
+            st.subheader("明日『預掛』觸發價")
+            colA, colB, colC = st.columns([1, 1, 1])
+            with colA:
+                st.metric("突破預掛買價（3%）≥", trig["crossover_buy"])
+                if not trig["prereq_buy_ok"]:
+                    st.caption("⚠️ 昨收未在 EMA 下方，嚴格規則下此條件不成立。")
+            with colB:
+                st.metric("突破預掛賣價（3%）≤", trig["crossover_sell"])
+                if not trig["prereq_sell_ok"]:
+                    st.caption("⚠️ 昨收未在 EMA 上方，嚴格規則下此條件不成立。")
+            with colC:
+                cb = "—" if trig["consec_buy"]  is None else trig["consec_buy"]
+                cs = "—" if trig["consec_sell"] is None else trig["consec_sell"]
+                st.metric("連續預掛買價（1%）≥", cb)
+                st.metric("連續預掛賣價（1%）≤", cs)
+            st.caption("說明：以上價格為**明天日內一旦觸價即成立**之門檻，係以今日 EMA 推導。")
+
+        # 下載
+        st.subheader("下載")
+        xlsx_bytes = to_excel_bytes(trades_df, summary_df, ticker, int(ema_span))
         st.download_button(
-            "📄 Download Excel (Trades + Summary)",
+            "📄 下載 Excel（交易明細＋摘要）",
             data=xlsx_bytes,
-            file_name=f"trades_{ticker.replace('.','_')}_EMA{ema_span}.xlsx",
+            file_name=f"trades_{ticker.replace('.','_')}_EMA{int(ema_span)}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             use_container_width=True
         )
 
-        # 圖片下載（Plotly -> PNG）
-        try:
-            png_bytes = fig_to_png_bytes_plotly(fig)
-            st.download_button(
-                "🖼️ Download Chart (PNG)",
-                data=png_bytes,
-                file_name=f"chart_{ticker.replace('.','_')}_EMA{ema_span}.png",
-                mime="image/png",
-                use_container_width=True
-            )
-        except Exception as e:
-            st.info("若要下載圖檔，請在 requirements.txt 加入 `kaleido`。")
+        # ===== 程式與策略說明 =====
+        with st.expander("🧭 程式與策略說明（點我展開）", expanded=False):
+            st.markdown(r"""
+**策略概念（長波段、單次入出）：**
+
+- 指標：EMA（指數移動平均），期間為 *N*（預設 23）。
+- 兩組進出規則：
+  1. **突破/跌破 3% 規則**  
+     - 買進：昨收 ≤ EMA、且當日價格上穿 EMA，**盤中最高價 ≥ EMA × (1+3%)**  
+     - 賣出：昨收 ≥ EMA、且當日價格下破 EMA，**盤中最低價 ≤ EMA × (1−3%)**
+  2. **連續 1% 規則（≥ 2 根）**  
+     - 連續 *n* 根，每根與 EMA 偏離 ≥ 1%（上或下），觸發對應買/賣。
+
+**EMA 更新**  
+`pandas.Series.ewm(span=N, adjust=False).mean()` 的平滑係數  
+\[
+K = \frac{2}{N+1}, \quad EMA_{t+1} = K \cdot P_{t+1} + (1-K)\cdot EMA_t
+\]
+
+**前一晚預掛觸發價（隔日 intraday 觸發即可成立）：**
+
+- 由上式推得隔日觸發價（以今日 EMA 估）  
+  - **突破買（3%）**  
+    \[
+    P_{\text{buy}} \ge \frac{(1+f)(1-K)}{1-K(1+f)} \cdot EMA_t
+    \]
+  - **突破賣（3%）**  
+    \[
+    P_{\text{sell}} \le \frac{(1-f)(1-K)}{1-K+Kf} \cdot EMA_t
+    \]
+  - **連續買/賣（1%）**：同上，將 \( f \) 替換為 \( g \)（你的 1%），且需「今天已連續 \(n-1\) 根」才顯示隔日價。
+
+**注意事項**
+
+- 以上僅為教學研究示範，**非投資建議**。盤中跳空、流動性與手續費、掛單型態（市價/限價/停損單）均會影響實作結果。
+- 資料來源：Yahoo Finance（`yfinance`），可能存在延遲或調整差異。
+- 手機操作：圖表支援**雙指縮放與拖曳**；點圖例可隱藏/顯示線條。
+""")
 
     except Exception as e:
-        st.error(f"Error: {e}")
-        st.stop()
+        st.error(f"發生錯誤：{e}")
 else:
-    st.info("輸入代碼與參數，按下 **Run Backtest 🚀** 開始。手機可雙指縮放圖表。")
+    st.info("輸入代碼與參數後，按下 **開始回測 🚀**。圖表圖例維持英文，其餘介面為繁體中文。")
