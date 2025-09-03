@@ -11,6 +11,7 @@ import yfinance as yf
 import streamlit as st
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
+import requests  # ← 新增：抓取台股中文名稱
 
 # ============ 預設參數 ============
 DEFAULT_EMA_SPAN = 23
@@ -23,10 +24,106 @@ st.set_page_config(page_title="EMA23 回測（3%/1%）", page_icon="📈", layou
 # ============ 小工具 ============
 def normalize_ticker(raw: str) -> str:
     s = raw.strip().upper()
-    # 台股只輸入數字（或尾碼一個英文字）時自動補 .TW
-    if re.fullmatch(r"\d+[A-Z]?", s) and not s.endswith(".TW"):
-        s = s + ".TW"
+    # 台股只輸入數字（或尾碼一個英文字）時自動補 .TW 或 .TWO
+    if re.fullmatch(r"\d+[A-Z]?", s) and not (s.endswith(".TW") or s.endswith(".TWO")):
+        # 先試 .TW
+        test_tw = s + ".TW"
+        try:
+            df = yf.download(test_tw, period="1d", progress=False)
+            if not df.empty:
+                return test_tw
+        except Exception:
+            pass
+        # 再試 .TWO
+        test_two = s + ".TWO"
+        try:
+            df = yf.download(test_two, period="1d", progress=False)
+            if not df.empty:
+                return test_two
+        except Exception:
+            pass
+        # 都沒有就回傳原始
+        return test_tw  # 預設回傳 .TW
     return s
+
+def _has_cjk(s: str) -> bool:
+    """偵測是否包含中日韓文字（用來判斷 yfinance 名稱是否已是中文）"""
+    return any('\u4e00' <= ch <= '\u9fff' for ch in str(s))
+
+@st.cache_data(show_spinner=False, ttl=60*60*24)
+def get_stock_name(ticker: str) -> str:
+    """
+    取得股票名稱：台股優先用 TWSE API 中文，否則 fallback twstock，再否則 yfinance。
+    回傳格式：鴻海（Hon Hai Precision Industry Co., Ltd.）或 Hon Hai Precision Industry Co., Ltd.
+    """
+    import re
+    import yfinance as yf
+    import requests
+
+    s = ticker.upper()
+    zh_name = ""
+    en_name = ""
+
+    # 1) 台股優先：TWSE 即時 API
+    m_tse  = re.match(r"^(\d{4})\.TW$",  s)
+    m_otc  = re.match(r"^(\d{4})\.TWO$", s)
+    try:
+        if m_tse or m_otc:
+            code = (m_tse or m_otc).group(1)
+            market = "tse" if m_tse else "otc"
+            url = f"https://mis.twse.com.tw/stock/api/getStockInfo.jsp?ex_ch={market}_{code}.tw&json=1&delay=0"
+            headers = {
+                "Referer": "https://mis.twse.com.tw/stock/index.jsp",
+                "User-Agent": "Mozilla/5.0"
+            }
+            r = requests.get(url, headers=headers, timeout=5)
+            if r.ok:
+                j = r.json()
+                arr = j.get("msgArray") or []
+                if arr and isinstance(arr, list):
+                    name_tw = (arr[0].get("n") or "").strip()
+                    name_en = (arr[0].get("nf") or "").strip()
+                    # 判斷 n 欄位是否為中文
+                    if re.search(r'[\u4e00-\u9fff]', name_tw):
+                        zh_name = name_tw
+                        en_name = name_en if name_en and name_en != zh_name else ""
+                    else:
+                        en_name = name_en or name_tw
+    except Exception:
+        pass
+
+    # 2) fallback: twstock 套件（如有安裝）
+    try:
+        import twstock
+        m = re.match(r"^(\d{4})\.TW$", s)
+        if m:
+            code = m.group(1)
+            stock = twstock.codes.get(code)
+            if stock:
+                zh_name = stock.name
+    except Exception:
+        pass
+
+    # 3) fallback: yfinance
+    try:
+        info = yf.Ticker(s).get_info()
+    except Exception:
+        info = {}
+
+    def _has_cjk(s):
+        return any('\u4e00' <= ch <= '\u9fff' for ch in str(s))
+
+    # 補英文名稱
+    if not en_name:
+        en_name = info.get("longName") or info.get("shortName") or ""
+
+    # 組合顯示
+    if zh_name:
+        if en_name and zh_name not in en_name:
+            return f"{zh_name}（{en_name}）"
+        return zh_name
+    # 沒中文，直接顯示英文
+    return en_name or ""
 
 @st.cache_data(show_spinner=False, ttl=600)
 def download_df(ticker: str, lookback: str) -> pd.DataFrame:
@@ -174,25 +271,25 @@ def make_plotly_figure(df: pd.DataFrame, trades_df: pd.DataFrame,
         showlegend=True
     ), row=1, col=1)
 
-    # --- Close（改為亮藍，手機暗色也清楚） ---
+    # --- Close（亮藍） ---
     fig.add_trace(go.Scatter(
         x=d["Date"], y=d["Close"], mode="lines", name="Close",
         line=dict(color="#1f77b4", width=1.2)
     ), row=1, col=1)
 
-    # --- EMA（橘色） ---
+    # --- EMA（橘色）---
     fig.add_trace(go.Scatter(
         x=d["Date"], y=d["EMA"], mode="lines", name=f"EMA{ema_span}",
         line=dict(color="#ff8c00", width=2)
     ), row=1, col=1)
 
-    # --- 成交量（下圖，柱狀，漲紅跌綠） ---
+    # --- 成交量（下圖，柱狀） ---
     fig.add_trace(go.Bar(
         x=d["Date"], y=d["Volume"], name="Volume",
         marker=dict(color=vol_colors), opacity=0.8, showlegend=False
     ), row=2, col=1)
 
-    # --- 買賣點標記（英文） ---
+    # --- 買賣點標記 ---
     if not trades_df.empty:
         closed = trades_df[trades_df["賣出日"].notna()]
         openpos = trades_df[trades_df["賣出日"].isna()]
@@ -298,7 +395,16 @@ with st.sidebar:
 if run_btn:
     try:
         ticker = normalize_ticker(raw_ticker)
-        st.write(f"**目前代碼：** `{ticker}`")
+
+        # 取得股票名稱（台股優先中文）
+        stock_name = get_stock_name(ticker)
+
+        # 顯示代碼 + 名稱
+        if stock_name:
+            st.write(f"**目前代碼：** `{ticker}`　｜　**股票名稱：** {stock_name}")
+        else:
+            st.write(f"**目前代碼：** `{ticker}`　｜　**股票名稱：** —")
+
         with st.spinner("下載資料與回測中…"):
             df = download_df(ticker, lookback)
             trades_df = backtest(df, int(ema_span), cross_filter, consec_filter, int(consec_n))
@@ -403,7 +509,7 @@ if run_btn:
      - 買進：昨收 ≤ EMA、且當日價格上穿 EMA，**盤中最高價 ≥ EMA × (1+3%)**  
      - 賣出：昨收 ≥ EMA、且當日價格下破 EMA，**盤中最低價 ≤ EMA × (1−3%)**
   2. **連續 1% 規則（≥ 2 根）**  
-     - 連續 *n* 根，每根與 EMA 偏離 ≥ 1%（上或下），觸發對應買/賣。
+     - 連續 *n* 根，每根與 EMA 偏離 ≥ 1%（上或下），觀發對應買/賣。
 
 **EMA 更新**  
 `pandas.Series.ewm(span=N, adjust=False).mean()` 的平滑係數  
